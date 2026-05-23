@@ -1,0 +1,551 @@
+;Aleksandra Zec, 89231167
+;Assembly pou free fall mini game
+JMP main
+JMP isr
+
+vsync: DW 0
+keypress: DW 0
+
+isr:
+	PUSH A
+    IN 1
+    CMP A, 4
+    JNE isr_keyboard
+    MOV [vsync], 1
+    MOV A, 4
+    OUT 2
+    JMP isr_return
+isr_keyboard:
+	IN 5
+    AND A, 1
+    CMP A, 1
+    JNE isr_keyclear
+    MOV [keypress], 1
+isr_keyclear:
+	IN 6
+    MOV A, 1
+    OUT 2 
+isr_return:
+	POP A
+    IRET
+
+
+
+;;global variables
+
+pou_state:
+    DW 0       		; 0 -waiting, 1 - falling, 2 - dead
+pou_position:
+    DW 0	  	 	; position of pou on (x,y)
+pou_direction:
+	DW 0			; 0 not moving, 1 for left, 2 for right
+next_pou_position:
+	DW 0			; next position, for collision checking
+score:
+    DB 0      		; current score
+v_scroll:
+	DW 0			; value of vertical offset
+v_scroll_speed:
+	DW 2
+string:
+	DB "Play Pou"
+    DB 0
+    
+;;tile definition+loading tiles
+
+tile_definitions:
+; The outline of pou (0xF0)
+    DB "\x03\xC0\x04\x20\x08\x10\x10\x08\x24\x44\x24\x44\x40\x02\x40\x02"
+    DB "\x88\x01\x8C\x01\x80\x01\x80\x01\x40\x02\x20\x04\x1F\xF8\x00\x00"
+; The white part of pou (0xF1)
+    DB "\x00\x00\x00\x00\x00\x00\x00\x00\x02\x20\x06\x60\x00\x00\x00\x00"
+    DB "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+; The brown part of the pou (0xF2)
+    DB "\x00\x00\x03\xC0\x07\xE0\x0F\xF0\x19\x98\x19\x98\x3F\xFC\x3F\xFC"
+    DB "\x77\xFE\x73\xFE\x7F\xFE\x7F\xFE\x3F\xFC\x1F\xF8\x00\x00\x00\x00"
+; Cloud top left (0xF3)
+    DB "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    DB "\x07\xC0\x1F\xF8\x7F\xFF\x7F\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"
+; Cloud top center (0xF4)
+    DB "\x00\x00\x00\x00\x00\x00\x00\x00\x0F\xF0\x3F\xFC\x7F\xFC\x7F\xFE"
+    DB "\xFF\xFE\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"
+; Cloud top right (0xF5)
+    DB "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1F\x80\x3F\xF0"
+    DB "\x7F\xF8\x7F\xFC\xFF\xFC\xFF\xFE\xFF\xFE\xFF\xFE\xFF\xFC\xFF\xF8"
+; Cloud bottom left (0xF6)
+    DB "\xFF\xFF\xFF\xFF\x7F\xFF\x3F\xFF\x3F\xFF\x1F\xFF\x0F\xFF\x03\xFF"
+    DB "\x00\xFF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+; Cloud bottom center (0xF7)
+    DB "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"
+    DB "\xFF\xFF\xFF\xFF\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+; Cloud bottom right (0xF8)
+    DB "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFE\xFF\xFD\xFF\xFC\xFF\xE0"
+    DB "\xFF\x00\xF8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+load_vram_tiles:
+    MOV C, tile_definitions	;pointer to tile definitions
+    MOV D, 0x9E00 			;start address 
+load_vram_tiles_loop:
+    CMP D, 0x9F40 			;end address
+    JE load_vram_tiles_return
+    MOV A, D      
+    OUT 8         
+    MOV A, [C]    
+    OUT 9         
+    ADD C, 2      
+    ADD D, 2      
+    JMP load_vram_tiles_loop
+load_vram_tiles_return:
+    RET
+
+
+;;drawing map
+
+;definitions of cloud positions, depending on if they are
+;generated left, right or in the middle
+;first and second cloud need seperate pointers for vscroll
+positions_array:
+cloud1:
+	DB 0x18
+cloud2:
+	DB 0
+    DB 0
+    DB 0
+    DB 0
+    DB 0
+    DB 0
+    DB 0
+    DB 0
+    DB 0
+    DB 0
+    DB 0
+	
+draw_map:
+	MOV A, 0xA300
+    OUT 8
+	MOV A, 19
+    OUT 9
+    MOV C, string ; pointer to string 
+	MOV D, 0x0808 ; pointer to text cell
+str_loop:
+	MOV A, D 
+	OUT 8 
+    MOV A, 0
+    OUT 9
+    MOV A, D
+	OUT 8 
+	MOVB AH, [C]
+	CMPB AH, 0 
+	JE str_break 
+	MOVB AL, 255 ; white color
+	OUT 9
+	INC C
+	ADD D, 2 
+	JMP str_loop
+str_break:
+	MOV D, 0
+    ;computing the address of the first cloud on the right
+    MOVB DH, 0x10	;start y address of clouds
+    MOVB DL, 0x18
+    MOV A, D
+    OUT 8
+    CALL draw_cloud_top
+    MOV C, 9		;counter for 9, since we have the first
+    				;and last two are copies of the first two
+    MOV B, cloud2 	;pointing to array of clouds
+    ADDB DH, 0x06	;the distance between the clouds
+draw_map_loop:
+	CMP C, 0
+    JE draw_map_finish
+    CALL cloud_generate	;calls function that generates the x
+    					;of clouds and draws them
+    INC B
+    ADDB DH, 0x06
+    DEC C
+    JMP draw_map_loop
+draw_map_finish:
+	;printing the last two clouds the same as the first two
+    ;used for seamless vscroll loop
+	MOVB DL, [cloud1]
+    MOV [B], D
+    MOV A, D
+    OUT 8
+    CALL draw_cloud_top
+    INC B
+   	MOVB DL, [cloud2]
+   	ADDB DH, 0x06
+    MOV [B], D
+    MOV A, D
+    OUT 8
+    CALL draw_cloud_top
+   	RET
+	
+;generating random cloud positions
+
+cloud_generate:
+	PUSH A
+    PUSH C
+    IN 10			;we take a random number in
+   	AND A, 0x0003	;make it between 0-3
+    CMP A, 2		;if two, right cloud
+    JE draw_cloud_right
+    CMP A, 1		;if one, center cloud
+    JE draw_cloud_center
+draw_cloud_left:
+	MOVB DL, 0x02	;compute only the x, we already have y
+    MOVB [B], DL	;save it to the array
+    MOV A, D
+    OUT 8
+    CALL draw_cloud_top	;draw it
+    JMP cloud_generate_return
+draw_cloud_right:
+	MOVB DL, 0x18	
+    MOVB [B], DL
+    MOV A, D
+    OUT 8
+    CALL draw_cloud_top
+    JMP cloud_generate_return
+draw_cloud_center:
+	MOVB DL, 0x0C
+    MOVB [B], DL
+    MOV A, D
+    OUT 8
+    CALL draw_cloud_top
+cloud_generate_return:
+	POP C
+    POP A
+	RET
+    
+    
+draw_cloud_top:
+	MOVB CH, 0xF3	;tile definition
+    MOVB CL, 251	;white/pinkish color
+draw_cloud_top_loop:
+	CMPB CH, 0xF5	;end of top cloud parts
+    JE draw_cloud_bottom
+    MOV A, C
+	OUT 9
+    ADDB CH, 1
+    ADDB DL, 2		;next address in x
+    MOV A, D
+    OUT 8
+	JMP draw_cloud_top_loop    
+draw_cloud_bottom:
+	SUBB DL, 6		;;go back to the leftmost parts of cloud
+    ADDB DH, 1		;;move to the second row (y)
+draw_cloud_bottom_loop:
+	CMPB CH, 0xF9	;end of bottom cloud parts
+    JE draw_cloud_return
+    MOV A, C
+    OUT 9
+    ADDB CH, 1
+    ADDB DL, 2		;next adress in x
+    MOV A, D
+    OUT 8
+    JMP draw_cloud_bottom_loop
+draw_cloud_return:
+	ADDB DH, 1		;move another y so we leave the cloud
+    RET
+
+;draw pou at [pou_position]
+
+draw_pou:
+    MOV B, draw_pou_colors 	;pointer to array of color indexes
+    MOV D, 0xA306           ;sprite 1 adress
+    MOV C, 3                ;counter for three sprites
+draw_pou_sprite:
+    CMP C, 0                
+    JE draw_pou_return
+    MOV A, D                
+    OUT 8                   
+    MOV A, [B]              
+    OUT 9                   
+    ADD D, 2               
+    MOV A, D                
+    OUT 8                   
+    MOV A, [pou_position]  	;get position from global var
+    OUT 9                   
+    ADD B, 2                
+    ADD D, 2                
+    DEC C                   
+    JMP draw_pou_sprite
+draw_pou_return:
+    RET
+
+draw_pou_colors:
+	DW 0xF000 	  ;black outline
+    DW 0xF1FF	  ;white for eyes
+    DW 0xF2D1	  ;brown color for body
+
+
+;;process keypress/calculate [next_pou_position]
+;;we move only with 2 keys, A for left and D for right
+
+process_keypress:
+	MOV A, [keypress]
+    CMP A, 0
+ 	JE process_keypress_real_return
+    MOV [pou_state], 1			;changes pou state to falling
+    IN 6						;get input and check which char
+    CMPB AL, 'A'
+    JE process_keypress_left
+    CMPB AL, 'a'
+    JE process_keypress_left
+    CMPB AL, 'D'
+    JE process_keypress_right
+    CMPB AL, 'd'
+    JE process_keypress_right
+  	JMP process_keypress_real_return
+process_keypress_left:
+	MOV B, [pou_position]		
+    SUBB BH, 5					
+    MOV [next_pou_position], B	
+    MOV [pou_direction], 1
+   	CALL check_next_position
+    JMP process_keypress_return
+process_keypress_right:
+	MOV B, [pou_position]
+    ADDB BH, 5
+    MOV [next_pou_position], B
+    MOV [pou_direction], 2
+    CALL check_next_position
+    JMP process_keypress_return
+process_keypress_return:
+	;is the key still held down?
+	IN 5
+    AND A, 2
+    CMP A, 2
+    JNE process_keypress_real_return
+	MOV [keypress], 0	
+process_keypress_real_return:
+	RET
+
+;;check if pou is going out of screen to the left or right
+;;this is how we validate the next position
+;;if he is, make him stuck
+
+check_next_position:
+	PUSH A
+    PUSH B
+	MOV B, [next_pou_position]
+	MOV A, [pou_direction]
+    CMP A, 1
+    JNE check_next_position_right
+ 	CMPB BH, 0x10
+    JB stay_stuck
+check_next_position_right:
+    CMPB BH, 0xE0
+    JA stay_stuck
+    JMP check_next_position_return
+stay_stuck:
+	MOV B, [pou_position]
+    MOV [pou_direction], 0
+check_next_position_return:
+	MOV [pou_position], B 		
+	POP B
+    POP A
+	RET
+    
+;check if pou is colliding a cloud
+;;first compute the adress of pou on the screen
+;;and compare it with the addresses of the clouds
+;;if they are in-line with each other, get the clouds index
+;;find said cloud, check if it is left,right or middle
+;;check using pou's x coordinates if he is on top of it
+;;if collided, change state
+;;if not, and inline- update score
+;;if not and not inline- return
+
+check_collision:
+	PUSH A
+    MOV C, 0x30
+    ADD C, [v_scroll]
+    CMP C, 256
+    JB check_collision_return
+    MOV B, 0x10		;height of first cloud
+    MOV D, 0			;counter
+    MOV A, 0
+awful_loop:
+	CMP D, 12
+    JE check_collision_return
+	CMPB BL, CL
+	JE getcloudindex
+    ADD B, 0x80
+    ADD A, 1
+    INC D
+    JMP awful_loop
+getcloudindex:
+    MOVB DL, CH
+    SUB D, 1
+    SHL D, 1
+    AND A, 0x0001
+    CMP A, 0
+    JE checkfr
+    ADD D, 1
+checkfr:
+	MOV A, positions_array
+    ;;;;get pointer to the cloud in question
+loopyboy:
+	CMP D, 0
+    JE compareboi
+   	INC A
+    DEC D
+    JMP loopyboy
+compareboi:
+	MOVB DL, [A]
+    MOV C, [pou_position]
+    CMPB DL, 0x0C
+    JB leftcompareboi
+    JA rightcompareboi
+    CMPB CH, 0x50 
+    JNA check_collision_cloud_return
+	CMPB CH, 0x90
+    JB collided
+    JMP check_collision_cloud_return
+leftcompareboi:
+   	CMPB CH, 0x40
+    JB collided
+    JMP check_collision_cloud_return
+rightcompareboi:
+	CMPB CH, 0xB0
+    JBE check_collision_cloud_return
+collided:
+	MOV [pou_state], 2
+    JMP check_collision_return
+check_collision_cloud_return:
+	MOVB AH, [score]
+    INCB AH
+    MOVB [score], AH
+check_collision_return:
+    POP A
+	RET
+
+;;checks if pou is dead and restarts the game values
+
+check_pou_state:
+	MOV A, [pou_state]
+    CMP A, 2
+    JNE check_pou_state_return
+    MOV [keypress], 0
+    MOV [v_scroll], 0
+    MOV [v_scroll_speed], 2
+    MOV A, 0xA304         
+    OUT 8     
+	MOV A, [v_scroll]
+    OUT 9
+    MOV [pou_direction], 0
+    MOV [next_pou_position], 0
+    MOV [pou_position], 0x7030
+    MOV [score], 0
+    CALL draw_score
+    MOV [pou_state], 0
+check_pou_state_return:
+	RET
+
+;;score function using two sprites, stored in
+;;0xA316 and 0xA31A
+;;to get the left digit, we divide by 10
+;;to get the right digit=score-(left digit * 10)
+
+draw_score:
+	MOVB CL, [score]
+    MOVB AL, CL
+    DIVB 10			
+    MOVB DL, AL		;in D, left digit
+    MULB 10
+    SUBB CL, AL		;in C, right digit
+    CMP D, 9
+    JA draw_score_return
+draw_score_change:
+    ADDB DL, 0x30
+    ADDB CL, 0x30
+    
+    MOV A, 0xA316
+    OUT 8
+    MOVB AH, DL
+    MOVB AL, 39
+    OUT 9
+    MOV A, 0xA318
+    OUT 8
+    MOV A, 0x70F0
+    OUT 9
+    
+    MOV A, 0xA31A
+    OUT 8
+    MOVB AH, CL
+    MOVB AL, 39
+    OUT 9
+    MOV A, 0xA31C
+    OUT 8
+    MOV A, 0x80F0
+    OUT 9
+    JMP draw_score_return
+draw_score_return:
+    RET
+
+
+;;vertical scroll
+;check if pou is waiting, if he is no scroll
+;loop the values from 256 to 1536
+;we can do this because the second and the last 
+;screen we use are the same 
+
+vertical_scroll:
+	PUSH A
+    MOV A, [pou_state]
+    CMP A, 0
+    JE vertical_scroll_return
+vertical_scroll_no_speed_change:
+	MOV A, 0xA304         ; Access the VRAM vScroll value
+    OUT 8     
+	MOV A, [v_scroll]
+    OUT 9
+    ADD A, [v_scroll_speed]
+    CMP A, 1536
+    JB vertical_scroll_return
+    MOV A, 256
+vertical_scroll_return:
+	MOV [v_scroll], A
+    POP A
+	RET
+   
+;;waits for vsync
+wait_frame:
+	PUSH A
+wait_frame_loop:
+    MOV A, [vsync]
+    CMP A, 0
+    JE wait_frame_loop
+    MOV [vsync], 0
+    POP A
+    RET
+    
+main:
+	MOV SP, 0x0FFF
+    MOV A, 1
+    OUT 7
+    MOV A, 0xA300				;make the background blue
+    OUT 8
+    MOV A, 19					
+    OUT 9
+    MOV [pou_state], 0			;pou's waiting
+    MOV [pou_position], 0x7030 	;pou's start position
+    CALL load_vram_tiles
+    CALL draw_pou
+    CALL draw_map
+    MOV A, 5
+    OUT 0
+    STI
+    
+;the game loop where we call all the functions
+;we need to use in every frame
+    
+game_loop:
+	CALL process_keypress
+    CALL check_collision
+    CALL draw_score
+    CALL draw_pou
+    CALL vertical_scroll
+    CALL check_pou_state
+    CALL wait_frame
+    JMP game_loop
